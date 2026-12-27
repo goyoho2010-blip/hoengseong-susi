@@ -1,0 +1,4 @@
+# Streamlit Community Cloud 리눅스 서버용 — PDF 한글 글꼴 폴백
+# (앱에는 assets/NotoSansCJKkr-Regular-subset.ttf 가 내장되어 있어 이 패키지가 없어도 한글 PDF가 나온다)
+fonts-nanum
+fonts-noto-cjk

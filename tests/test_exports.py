@@ -151,17 +151,82 @@ def test_results_hwpx_opens_in_rhwp(tmp_path, dummy_students_and_apps):
     assert "홍길동" in flat and len(exports.HWPX_COLS) == 11
 
 
+# ── PDF ──────────────────────────────────────────────────────────────────
+def test_result_pdf_structure(dummy_students_and_apps):
+    students, apps = _with_updates(dummy_students_and_apps)
+    data = exports.build_result_pdf(students, apps, generated_at="2026-12-27T14:00:00+09:00")
+    assert isinstance(data, (bytes, bytearray)) and data[:5] == b"%PDF-"
+    assert data.rstrip()[-5:] == b"%%EOF"
+    check = exports.validate_pdf(data)
+    assert check["ok"], check["errors"]
+    assert check["pages"] >= 1
+    # A4 가로(841.89 × 595.28 pt)
+    import re
+
+    box = re.search(rb"/MediaBox\s*\[\s*0\s+0\s+([\d.]+)\s+([\d.]+)\s*\]", data)
+    assert box and float(box.group(1)) == pytest.approx(841.89, abs=0.5)
+    assert float(box.group(2)) == pytest.approx(595.28, abs=0.5)
+    # 한글 글꼴을 내장(임베드)한다 — 폰트 없이도 글자가 그대로 보인다
+    assert b"FontFile2" in data
+    assert exports.validate_pdf(b"not a pdf")["ok"] is False
+
+
+def test_result_pdf_has_korean_text_and_summary(dummy_students_and_apps):
+    pypdf = pytest.importorskip("pypdf")
+    students, apps = _with_updates(dummy_students_and_apps)
+    data = exports.build_result_pdf(students, apps, generated_at="2026-12-27T14:00:00+09:00")
+    reader = pypdf.PdfReader(io.BytesIO(data))
+    assert len(reader.pages) == exports.validate_pdf(data)["pages"]
+    text = "\n".join((p.extract_text() or "") for p in reader.pages)
+    for needle in ("2027학년도 횡성인재육성관 수시 결과 현황", "대학별 등급", "학생 5명", "지원 15건",
+                   "홍길동", "가람고", "예비그룹b", "합격", "추합", "예비", "불합격", "미입력", "최종등록"):
+        assert needle in text, needle
+    # 대학별 등급 숫자와 전형·학과도 그대로 나온다
+    assert "2.48" in text and "국문학과" in text
+
+
+def test_result_pdf_multipage_repeats_header(dummy_students_and_apps):
+    students, apps = _with_updates(dummy_students_and_apps)
+    big = []
+    for k in range(12):
+        for a in apps:
+            row = dict(a)
+            row["id"] = f"{a['id']}-{k}"
+            big.append(row)
+    assert len(big) == EXPECTED_APPS * 12
+    data = exports.build_result_pdf(students, big, generated_at="2026-12-27T14:00:00+09:00")
+    check = exports.validate_pdf(data)
+    assert check["ok"] and check["pages"] > 1  # 쪽 넘김
+
+    pypdf = pytest.importorskip("pypdf")
+    reader = pypdf.PdfReader(io.BytesIO(data))
+    assert len(reader.pages) == check["pages"]
+    # 머리행(표 제목)이 모든 쪽에 반복된다
+    for page in reader.pages:
+        page_text = page.extract_text() or ""
+        for col in exports.PDF_COLS:
+            assert col in page_text, (col, page_text[:120])
+
+
+def test_result_pdf_empty_is_still_valid():
+    data = exports.build_result_pdf([], [], generated_at="2026-12-27T14:00:00+09:00")
+    assert data[:5] == b"%PDF-"
+    check = exports.validate_pdf(data)
+    assert check["ok"] and check["pages"] == 1
+
+
 # ── 배포표 ────────────────────────────────────────────────────────────────
 def test_distribution_xlsx_formulas_and_values(parsed_dummy):
     creds = seed.issue_credentials(parsed_dummy)
     rows = seed.distribution_rows(creds)
-    base = "https://hoengseong-susi.streamlit.app"
+    base = "https://26-7-susi.streamlit.app"
     data = exports.build_distribution_xlsx(rows, base_url=base)
     wb = openpyxl.load_workbook(io.BytesIO(data))
     assert wb.sheetnames == ["배포용", "안내", "값 미리보기(고정)"]
     ws = wb["배포용"]
     assert ws["B2"].value == base
-    assert [ws.cell(5, c).value for c in range(1, 8)] == ["연번", "학교", "이름", "고유토큰", "개인링크", "초기비번", "카톡 발송용 문구"]
+    assert [ws.cell(5, c).value for c in range(1, 9)] == exports.DIST_HEADERS
+    assert "공통주소" in exports.DIST_HEADERS and "비밀번호(4자리)" in exports.DIST_HEADERS
     assert ws.max_row == 5 + EXPECTED_STUDENTS
     for i, row in enumerate(rows):
         r = 6 + i
@@ -172,12 +237,16 @@ def test_distribution_xlsx_formulas_and_values(parsed_dummy):
         f_link = ws.cell(r, 5).value
         assert f_link.startswith("=") and "$B$2" in f_link and f"/?t=\"&D{r}" in f_link
         assert ws.cell(r, 6).value == row["password"]
-        f_msg = ws.cell(r, 7).value
-        assert f_msg.startswith("=") and "CHAR(10)" in f_msg and f"E{r}" in f_msg and f"C{r}" in f_msg and f"F{r}" in f_msg
-        # 비번·토큰 형식
+        f_common = ws.cell(r, 7).value
+        assert f_common.startswith("=") and "$B$2" in f_common and "?t=" not in f_common
+        f_msg = ws.cell(r, 8).value
+        assert f_msg.startswith("=") and "CHAR(10)" in f_msg
+        assert f"G{r}" in f_msg and f"B{r}" in f_msg and f"C{r}" in f_msg and f"F{r}" in f_msg
+        assert "비밀번호(4자리)" in f_msg and "?t=" not in f_msg
+        # 비번·토큰 형식 — 비번은 숫자 4자리
         import re
 
-        assert re.fullmatch(r"[A-Z2-9]{6}", row["password"]) and not (set(row["password"]) & set("O0I1"))
+        assert re.fullmatch(r"\d{4}", row["password"])
         assert re.fullmatch(r"[0-9a-f]{16}", row["token"])
     # 토큰·비번은 서로 다르다
     assert len({r["token"] for r in rows}) == EXPECTED_STUDENTS
@@ -187,27 +256,30 @@ def test_distribution_xlsx_formulas_and_values(parsed_dummy):
     ws3 = wb["값 미리보기(고정)"]
     for i, row in enumerate(rows):
         r = 4 + i
-        assert ws3.cell(r, 4).value == f"{base}/?t={row['token']}"
-        assert ws3.cell(r, 5).value == row["password"]
-        assert ws3.cell(r, 6).value == exports.kakao_message(row, "", base_url=base)
-        assert f"{base}/?t={row['token']}" in ws3.cell(r, 6).value
-        assert row["password"] in ws3.cell(r, 6).value
+        assert ws3.cell(r, 4).value == row["password"]
+        assert ws3.cell(r, 5).value == base  # 공통주소
+        assert ws3.cell(r, 6).value == f"{base}/?t={row['token']}"  # 개인링크(하위 호환)
+        msg = ws3.cell(r, 7).value
+        assert msg == exports.kakao_message(row, base_url=base)
+        assert base in msg and row["password"] in msg and "비밀번호(4자리)" in msg
 
 
 def test_distribution_xlsx_base_url_trailing_slash(parsed_dummy):
     rows = seed.distribution_rows(seed.issue_credentials(parsed_dummy))
     data = exports.build_distribution_xlsx(rows, base_url="https://example.com/app/")
     ws3 = openpyxl.load_workbook(io.BytesIO(data))["값 미리보기(고정)"]
-    assert ws3.cell(4, 4).value == f"https://example.com/app/?t={rows[0]['token']}"  # 슬래시 중복 없음
-    assert "//?t=" not in ws3.cell(4, 4).value
+    assert ws3.cell(4, 5).value == "https://example.com/app"  # 슬래시 중복 없음
+    assert ws3.cell(4, 6).value == f"https://example.com/app/?t={rows[0]['token']}"
+    assert "//?t=" not in ws3.cell(4, 6).value
 
 
 def test_kakao_message_contains_key_parts():
-    row = {"name": "홍길동", "school": "가람고", "token": "abc123", "password": "AB23CD"}
-    msg = exports.kakao_message(row, "", base_url="https://x.example/")
-    assert "홍길동" in msg and "가람고" in msg and "AB23CD" in msg
-    assert "https://x.example/?t=abc123" in msg
-    assert "최종등록" in msg
+    row = {"name": "홍길동", "school": "가람고", "token": "abc123", "password": "0421"}
+    msg = exports.kakao_message(row, base_url="https://x.example/")
+    assert "홍길동" in msg and "가람고" in msg and "0421" in msg
+    assert "https://x.example" in msg and "?t=" not in msg  # 공통 주소로 접속
+    assert "비밀번호(4자리)" in msg and "최종등록" in msg
+    assert "https://x.example//" not in msg
 
 
 # ── 개인링크 목록(원장님 화면) ─────────────────────────────────────────────

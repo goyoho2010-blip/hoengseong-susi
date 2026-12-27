@@ -2,7 +2,7 @@
 
 규칙
 - 학생은 (정규화한 학교, 정규화한 이름)으로 기존 명부와 맞춘다. 맞으면 기존 id·토큰·비번 유지,
-  없으면 새 학생(새 토큰·새 6자리 비번 발급 → 반영 직후 화면에 1회 표시).
+  없으면 새 학생(새 토큰·새 4자리 비번 발급 → 반영 직후 화면에 1회 표시).
 - 지원 건은 (학생, 대학, 전형, 학과)로 맞춘다.
 - 반영 방식 두 가지:
   · overwrite  : 엑셀에 **값이 적힌 칸만** 덮어쓴다(엑셀 빈칸으로 학생이 입력한 결과를 지우지 않는다).
@@ -227,7 +227,7 @@ def apply_import(store, parsed: parsing.ParsedData, mode: str = MODE_OVERWRITE) 
     applications = store.list_all_applications()
     plan = build_import_plan(students, applications, parsed, mode=mode)
 
-    # 1) 새 학생 — 새 토큰·새 6자리 비번 발급(원문은 여기서만 돌려준다)
+    # 1) 새 학생 — 새 토큰·새 4자리 비번 발급(원문은 여기서만 돌려준다)
     created: list[dict] = []
     for ns in plan.new_students:
         public, password = store.create_student(

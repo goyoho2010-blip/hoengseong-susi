@@ -1,10 +1,13 @@
-"""내보내기 — 원장님용 엑셀(.xlsx), 한글(.hwpx), 배포표·개인링크 목록.
+"""내보내기 — 원장님용 엑셀(.xlsx), 한글(.hwpx), PDF(.pdf), 배포표·개인링크 목록.
 
 - `.xlsx`: openpyxl 로 3개 시트(전체 현황 · 학생별 요약 · 집계)를 만든다.
 - `.hwpx`: `assets/hwpx_base.hwpx`(한글과컴퓨터 HWPX 스캐폴드 기본 서식)를 바탕으로
   `Contents/section0.xml` 을 직접 만들어 넣는다 — 서버(Streamlit Cloud)에 별도 한글 도구 없이
   표준 라이브러리(zipfile + XML 문자열)만으로 열리는 HWPX를 만든다.
   ZIP/XML 무결성은 `validate_hwpx()`로 검사한다(테스트와 화면 다운로드 전 점검).
+- `.pdf`: reportlab 으로 A4 가로 결과표를 만든다. 한글 폰트는 저장소의 서브셋 폰트
+  `assets/NotoSansCJKkr-Regular-subset.ttf`(SIL OFL 1.1)를 먼저 쓰고, 없으면 시스템의
+  Noto Sans CJK / 나눔고딕 등을 찾는다 → 어느 서버에서도 한글이 깨지지 않는다.
 - 실제 학생 데이터는 여기 없다. 모든 함수는 인자로 받은 데이터로만 만든다.
 """
 
@@ -39,7 +42,7 @@ from parsing import (
     STATUS_WAIT,
 )
 
-DEFAULT_BASE_URL = "https://hoengseong-susi.streamlit.app"
+DEFAULT_BASE_URL = "https://26-7-susi.streamlit.app"
 _BASE_HWPX = Path(__file__).resolve().parent / "assets" / "hwpx_base.hwpx"
 
 # 브랜드 색(9to10·학습NAVI와 같은 계열: 짙은 남색 + 금색)
@@ -715,17 +718,21 @@ def _base_url_formula(base_cell: str) -> str:
     return f'IF(RIGHT({base_cell},1)="/",LEFT({base_cell},LEN({base_cell})-1),{base_cell})'
 
 
-def kakao_message(row: Mapping[str, Any], link: str, *, base_url: str = DEFAULT_BASE_URL) -> str:
-    """학생에게 보낼 카톡 문구(엑셀 수식과 같은 내용)."""
-    base = base_url.rstrip("/")
+def kakao_message(row: Mapping[str, Any], base_url: str = DEFAULT_BASE_URL) -> str:
+    """학생에게 보낼 카톡 문구(공통 주소 로그인 · 엑셀 수식과 같은 내용)."""
+    base = (base_url or DEFAULT_BASE_URL).rstrip("/")
     return (
         "[횡성인재육성관 2027학년도 수시 결과 입력 안내]\n"
-        f"{row.get('name','')} 학생, 아래 개인 링크로 들어가 본인 확인 후 지원한 대학별 결과"
-        "(합격·추합·예비·불합격)와 예비번호, 최종등록을 선택해 저장해 주세요.\n"
-        f"▶ 링크: {base}/?t={row.get('token','')}\n"
-        f"▶ 본인 확인: 학교 {row.get('school','')} / 이름 {row.get('name','')} / 비번 {row.get('password','')}\n"
-        "※ 결과가 바뀌면 같은 링크로 다시 들어가 고칠 수 있습니다. 링크·비번은 본인만 사용해 주세요."
+        f"{row.get('name','')} 학생, 아래 주소로 들어가 학교·이름·비밀번호(4자리)를 입력하면 "
+        "본인의 대학지원현황표가 열립니다.\n"
+        "지원한 대학별로 결과(합격·추합·예비·불합격)와 예비번호, 최종등록을 골라 저장해 주세요.\n"
+        f"▶ 주소: {base}\n"
+        f"▶ 본인 확인: 학교 {row.get('school','')} / 이름 {row.get('name','')} / 비밀번호 {row.get('password','')}\n"
+        "※ 결과가 바뀌면 같은 주소로 다시 들어가 고칠 수 있습니다. 비밀번호는 본인만 사용해 주세요."
     )
+
+
+DIST_HEADERS = ["연번", "학교", "이름", "고유토큰", "개인링크(직접 접속)", "비밀번호(4자리)", "공통주소", "카톡 발송용 문구"]
 
 
 def build_distribution_xlsx(
@@ -734,18 +741,19 @@ def build_distribution_xlsx(
     base_url: str = DEFAULT_BASE_URL,
     generated_at: str | None = None,
 ) -> bytes:
-    """학생별 연번·학교·이름·토큰·개인링크(수식)·초기비번·카톡 문구(수식) 배포표.
+    """학생별 연번·학교·이름·비번(4자리)·공통주소·카톡 문구 배포표.
 
-    rows: [{seq, school, name, token, password}] — password 는 이 로컬 파일에만 들어간다.
-    B2(기본 주소)를 바꾸면 개인링크(E열)와 카톡 문구(G열)가 자동으로 다시 계산된다.
+    rows: [{seq, school, name, token, password}] — password 원문은 이 파일(로컬 보관)에만 들어간다.
+    B2(기본 주소)를 바꾸면 개인링크(E열)·공통주소(G열)·카톡 문구(H열)가 자동으로 다시 계산된다.
+    학생은 이제 **공통 주소**로 들어가 학교·이름·비밀번호(4자리)만 입력하면 된다(?t= 링크도 계속 동작).
     """
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "배포용"
-    last_col = 7
+    last_col = 8
 
     ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=last_col)
-    ws["A1"] = "2027학년도 횡성인재육성관 수시 결과 입력 — 개인링크·초기비번 배포표"
+    ws["A1"] = "2027학년도 횡성인재육성관 수시 결과 입력 — 비밀번호(4자리)·공통주소 배포표"
     ws["A1"].font = TITLE_FONT
     ws["A1"].alignment = Alignment(horizontal="left", vertical="center")
     ws.row_dimensions[1].height = 26
@@ -758,20 +766,20 @@ def build_distribution_xlsx(
     ws["B2"].fill = INPUT_FILL
     ws["B2"].border = BORDER
     ws["B2"].alignment = Alignment(horizontal="left", vertical="center")
-    ws["C2"] = "← 이 칸(노란색)의 주소를 바꾸면 아래 개인링크와 카톡 문구가 한 번에 바뀝니다."
+    ws["C2"] = "← 이 칸(노란색)의 주소를 바꾸면 아래 공통주소·개인링크·카톡 문구가 한 번에 바뀝니다."
     ws["C2"].font = NOTE_FONT
     ws["C2"].alignment = Alignment(horizontal="left", vertical="center")
     ws.merge_cells(start_row=2, start_column=3, end_row=2, end_column=last_col)
 
     ws.merge_cells(start_row=3, start_column=1, end_row=3, end_column=last_col)
     ws["A3"] = (
-        "※ 개인링크(E열)와 카톡 문구(G열)는 수식입니다. 학생에게 보낼 때는 카톡 문구 칸을 복사해 그대로 붙여넣으세요. "
+        "※ 공통주소(G열)와 카톡 문구(H열)는 수식입니다. 학생에게 보낼 때는 카톡 문구 칸을 복사해 그대로 붙여넣으세요. "
+        "학생은 공통주소로 들어가 학교·이름·비밀번호(4자리)만 입력하면 본인 대학지원현황표가 열립니다. "
         "이 파일에는 학생 이름·비번이 있으니 공유하거나 GitHub에 올리지 말고 로컬에만 보관하세요."
     )
     ws["A3"].font = NOTE_FONT
 
-    headers = ["연번", "학교", "이름", "고유토큰", "개인링크", "초기비번", "카톡 발송용 문구"]
-    _header_row(ws, 5, headers, height=24)
+    _header_row(ws, 5, DIST_HEADERS, height=24)
 
     first_data = 6
     for i, row in enumerate(rows):
@@ -782,38 +790,42 @@ def build_distribution_xlsx(
         ws.cell(row=r, column=4, value=row.get("token", "")).alignment = CENTER
         ws.cell(row=r, column=5, value=f'=IF($B$2="","",{_base_url_formula("$B$2")}&"/?t="&D{r})').alignment = LEFT
         ws.cell(row=r, column=6, value=row.get("password", "")).alignment = CENTER
-        ws.cell(row=r, column=6).font = Font(name="맑은 고딕", size=10, bold=True, color="92400E")
-        ws.cell(row=r, column=7, value=(
-            '="[횡성인재육성관 2027학년도 수시 결과 입력 안내]"&CHAR(10)&C{r}&" 학생, 아래 개인 링크로 들어가 '
-            '본인 확인 후 지원한 대학별 결과(합격·추합·예비·불합격)와 예비번호, 최종등록을 선택해 저장해 주세요."&CHAR(10)'
-            '&"▶ 링크: "&E{r}&CHAR(10)&"▶ 본인 확인: 학교 "&B{r}&" / 이름 "&C{r}&" / 비번 "&F{r}&CHAR(10)'
-            '&"※ 결과가 바뀌면 같은 링크로 다시 들어가 고칠 수 있습니다. 링크·비번은 본인만 사용해 주세요."'
+        ws.cell(row=r, column=6).font = Font(name="맑은 고딕", size=11, bold=True, color="92400E")
+        ws.cell(row=r, column=7, value=f'=IF($B$2="","",{_base_url_formula("$B$2")})').alignment = LEFT
+        ws.cell(row=r, column=8, value=(
+            '="[횡성인재육성관 2027학년도 수시 결과 입력 안내]"&CHAR(10)'
+            '&"아래 주소로 들어가 학교·이름·비밀번호(4자리)를 입력하면 본인의 대학지원현황표가 열립니다."&CHAR(10)'
+            '&"지원한 대학별로 결과(합격·추합·예비·불합격)와 예비번호, 최종등록을 골라 저장해 주세요."&CHAR(10)'
+            '&"▶ 주소: "&G{r}&CHAR(10)'
+            '&"▶ 본인 확인: 학교 "&B{r}&" / 이름 "&C{r}&" / 비밀번호 "&F{r}&CHAR(10)'
+            '&"※ 결과가 바뀌면 같은 주소로 다시 들어가 고칠 수 있습니다. 비밀번호는 본인만 사용해 주세요."'
         ).format(r=r))
-        ws.cell(row=r, column=7).alignment = LEFT_TOP
+        ws.cell(row=r, column=8).alignment = LEFT_TOP
         for c in range(1, last_col + 1):
             cell = ws.cell(row=r, column=c)
             cell.border = BORDER
-            if c != 7 and c != 6:
+            if c not in (6, 8):
                 cell.font = BODY_FONT
-        ws.row_dimensions[r].height = 88
+        ws.row_dimensions[r].height = 96
     last_row = first_data + len(rows) - 1
     if rows:
-        ws.auto_filter.ref = f"A5:G{last_row}"
+        ws.auto_filter.ref = f"A5:H{last_row}"
     ws.freeze_panes = "A6"
-    _set_widths(ws, [6, 11, 11, 20, 48, 10, 92])
+    _set_widths(ws, [6, 11, 11, 20, 32, 13, 30, 92])
 
     # ── 시트 2: 안내 ────────────────────────────────────────────────────
     ws2 = wb.create_sheet("안내")
     guide = [
-        ("2027학년도 횡성인재육성관 수시 결과 입력 — 배포표 사용 안내", TITLE_FONT),
+        ("2027학년도 횡성인재육성관 수시 결과 입력 — 비밀번호(4자리)·공통주소 배포표 사용 안내", TITLE_FONT),
         ("", None),
-        ("1. '배포용' 시트 B2(기본 주소)에 실제 Streamlit 주소가 들어 있습니다(기본값 https://hoengseong-susi.streamlit.app).", BODY_FONT),
-        ("   · 주소가 바뀌면 B2만 고치세요. E열 개인링크와 G열 카톡 문구가 자동으로 바뀝니다.", BODY_FONT),
-        ("2. 학생 한 명에게 보낼 내용은 G열(카톡 발송용 문구)을 복사해 그대로 붙여넣으면 됩니다.", BODY_FONT),
-        ("   · 링크(?t=토큰)는 학생마다 다르며, 링크를 아는 것만으로는 들어갈 수 없습니다 — 학교·이름·개인 비번을 함께 확인합니다.", BODY_FONT),
-        ("3. 초기 비번은 6자리(혼동 문자 O·0·I·1 제외). DB에는 솔트 해시만 저장되므로 이 파일을 잃으면 다시 볼 수 없습니다.", BODY_FONT),
+        (f"1. '배포용' 시트 B2(기본 주소)에 실제 주소가 들어 있습니다(기본값 {DEFAULT_BASE_URL}).", BODY_FONT),
+        ("   · 주소가 바뀌면 B2만 고치세요. G열 공통주소·E열 개인링크·H열 카톡 문구가 자동으로 바뀝니다.", BODY_FONT),
+        ("2. 학생 한 명에게 보낼 내용은 H열(카톡 발송용 문구)을 복사해 그대로 붙여넣으면 됩니다.", BODY_FONT),
+        ("   · 학생은 공통 주소로 들어가 학교·이름·비밀번호(4자리)만 입력하면 본인 대학지원현황표가 열립니다.", BODY_FONT),
+        ("   · 예전에 보낸 개인링크(?t=토큰, E열)도 그대로 동작합니다(토큰 + 학교·이름·비번 확인).", BODY_FONT),
+        ("3. 비밀번호는 숫자 4자리입니다. DB에는 솔트 해시만 저장되므로 이 파일을 잃으면 다시 볼 수 없습니다.", BODY_FONT),
         ("   · 비번을 잊은 학생은 원장님 화면(?mode=admin) > '학생·링크 관리'에서 새 비번을 발급해 전달하세요.", BODY_FONT),
-        ("   · 링크가 새어 나갔다고 생각되면 같은 화면에서 토큰을 새로 발급하면 기존 링크는 곧바로 무효가 됩니다.", BODY_FONT),
+        ("   · 학생 전원을 한 번에 4자리로 바꾸려면 같은 화면의 '전체 비번 4자리 일괄 재발급'을 누르세요.", BODY_FONT),
         ("4. '값 미리보기(고정)' 시트는 수식 계산 전에도 내용을 확인할 수 있게 값을 그대로 적어 둔 사본입니다(자동 갱신 안 됨).", BODY_FONT),
         ("5. ⚠️ 이 파일에는 학생 실명·비번이 들어 있습니다. 공유 링크·클라우드 공개 폴더·GitHub에 올리지 마세요.", Font(name="맑은 고딕", size=10, bold=True, color="B91C1C")),
         ("", None),
@@ -830,22 +842,23 @@ def build_distribution_xlsx(
     ws3 = wb.create_sheet("값 미리보기(고정)")
     ws3["A1"] = "값 미리보기(고정) — B2 주소를 바꾸면 '배포용' 시트의 수식이 자동 갱신됩니다(이 시트는 사본)."
     ws3["A1"].font = NOTE_FONT
-    _header_row(ws3, 3, ["연번", "학교", "이름", "개인링크", "초기비번", "카톡 발송용 문구"], height=22)
-    base = (base_url or "").rstrip("/")
+    _header_row(ws3, 3, ["연번", "학교", "이름", "비밀번호(4자리)", "공통주소", "개인링크(직접 접속)", "카톡 발송용 문구"], height=22)
+    base = (base_url or DEFAULT_BASE_URL).rstrip("/")
     for i, row in enumerate(rows):
         r = 4 + i
         link = f"{base}/?t={row.get('token','')}" if base else ""
-        vals = [row.get("seq", i + 1), row.get("school", ""), row.get("name", ""), link, row.get("password", ""),
-                kakao_message(row, link, base_url=base_url)]
+        vals = [row.get("seq", i + 1), row.get("school", ""), row.get("name", ""), row.get("password", ""), base, link,
+                kakao_message(row, base_url=base_url)]
         for c, v in enumerate(vals, start=1):
             cell = ws3.cell(row=r, column=c, value=v)
             cell.font = BODY_FONT
             cell.border = BORDER
-            cell.alignment = LEFT_TOP if c == 6 else (LEFT if c == 4 else CENTER)
-        ws3.row_dimensions[r].height = 88
-    _set_widths(ws3, [6, 11, 11, 48, 10, 92])
+            cell.alignment = LEFT_TOP if c == 7 else (LEFT if c in (5, 6) else CENTER)
+        ws3.cell(row=r, column=4).font = Font(name="맑은 고딕", size=11, bold=True, color="92400E")
+        ws3.row_dimensions[r].height = 96
+    _set_widths(ws3, [6, 11, 11, 13, 30, 32, 92])
 
-    wb.properties.title = "2027학년도 횡성인재육성관 수시 개인링크·초기비번 배포표"
+    wb.properties.title = "2027학년도 횡성인재육성관 수시 비밀번호(4자리)·공통주소 배포표"
     wb.properties.creator = "횡성인재육성관 수시 결과 입력 앱"
     return _xlsx_bytes(wb)
 
@@ -899,3 +912,221 @@ def build_links_xlsx(
     _set_widths(ws, [6, 11, 11, 7, 6, 20, 48, 10, 16, 16])
     wb.properties.title = "2027학년도 횡성인재육성관 수시 개인링크 목록"
     return _xlsx_bytes(wb)
+
+
+# ════════════════════════════════════════════════════════════════════════
+# 4) 원장님용 결과표 PDF (.pdf)
+# ════════════════════════════════════════════════════════════════════════
+PDF_COLS = ["연번", "성명", "학교", "대학별 등급", "대학", "전형", "학과", "결과", "예비번호", "최종등록"]
+# A4 가로(297mm) - 좌우 여백 14mm×2 = 269mm 안에 들어가게
+PDF_COL_WIDTHS_MM = [11, 22, 21, 17, 34, 60, 43, 16, 19, 21]
+PDF_TITLE = "2027학년도 횡성인재육성관 수시 결과 현황"
+PDF_FONT_NAME = "SusiKorean"
+_FONT_CACHE: dict[str, str] = {}
+_ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+
+# 한글 폰트 후보(순서대로). (경로, ttc 서브폰트 번호) — 첫 번째는 저장소에 포함된 OFL 서브셋 폰트
+_KOREAN_FONT_CANDIDATES: tuple[tuple[Path, int], ...] = (
+    (_ASSETS_DIR / "NotoSansCJKkr-Regular-subset.ttf", 0),
+    (Path("/usr/share/fonts/pickle-hwp/NotoSansCJKkr-Regular.ttf"), 0),
+    (Path("/usr/share/fonts/truetype/nanum/NanumGothic.ttf"), 0),
+    (Path("/usr/share/fonts/truetype/nanum/NanumBarunGothic.ttf"), 0),
+    (Path("/usr/share/fonts/truetype/unfonts-core/UnDotum.ttf"), 0),
+    (Path("/usr/share/fonts/truetype/noto/NotoSansCJKkr-Regular.ttf"), 0),
+    (Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"), 1),
+    (Path("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"), 1),
+    (Path("/System/Library/Fonts/AppleSDGothicNeo.ttc"), 0),
+    (Path("C:/Windows/Fonts/malgun.ttf"), 0),
+)
+
+
+def _korean_font_name() -> str:
+    """한글 PDF용 폰트를 한 번만 등록하고 그 이름을 돌려준다.
+
+    ① 저장소 `assets/` 의 서브셋 폰트 → ② 시스템 폰트(나눔·Noto·맑은 고딕 …) → ③ 최후에는
+    ReportLab 내장 CID 폰트(HY고딕 — 미리보기 프로그램에 따라 글꼴 대체)를 쓴다.
+    """
+    cached = _FONT_CACHE.get(PDF_FONT_NAME)
+    if cached:
+        return cached
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+
+    candidates = list(_KOREAN_FONT_CANDIDATES)
+    for base in (Path("/usr/share/fonts"), Path("/usr/local/share/fonts")):
+        if base.is_dir():
+            for pattern in ("**/NotoSansCJKkr*-Regular.ttf", "**/NotoSansKR*-Regular.ttf", "**/NanumGothic.ttf"):
+                for found in sorted(base.glob(pattern)):
+                    candidates.append((found, 0))
+
+    seen: set[str] = set()
+    for path, index in candidates:
+        key = f"{path}#{index}"
+        if key in seen or not path.is_file():
+            continue
+        seen.add(key)
+        try:
+            pdfmetrics.registerFont(TTFont(PDF_FONT_NAME, str(path), subfontIndex=index))
+        except Exception:  # noqa: BLE001 - 다음 후보로 넘어간다(CFF 아웃라인 폰트 등)
+            continue
+        _FONT_CACHE[PDF_FONT_NAME] = PDF_FONT_NAME
+        return PDF_FONT_NAME
+
+    from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+
+    pdfmetrics.registerFont(UnicodeCIDFont("HYGothic-Medium"))
+    _FONT_CACHE[PDF_FONT_NAME] = "HYGothic-Medium"
+    return "HYGothic-Medium"
+
+
+def _pdf_status_color(status: Any) -> str:
+    return {
+        STATUS_PASS: "#065F46",
+        STATUS_EXTRA: "#1E40AF",
+        STATUS_WAIT: "#92400E",
+        STATUS_FAIL: "#64748B",
+        STATUS_NONE: "#94A3B8",
+    }.get(status if status in STATUS_LABELS else STATUS_NONE, "#334155")
+
+
+def _pdf_final_color(final: Any) -> str:
+    return {
+        FINAL_ENROLL: "#065F46",
+        FINAL_DECLINE: "#991B1B",
+        FINAL_NONE: "#94A3B8",
+    }.get(final if final in FINAL_LABELS else FINAL_NONE, "#334155")
+
+
+def build_result_pdf(
+    students: list[dict],
+    applications: list[dict],
+    *,
+    title: str = PDF_TITLE,
+    generated_at: str | None = None,
+) -> bytes:
+    """원장님용 전체 결과표(.pdf) — A4 가로 · 머리행 매 페이지 반복 · 요약 통계 포함."""
+    from reportlab.lib import colors
+    from reportlab.lib.enums import TA_CENTER, TA_LEFT
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    stamp = generated_at or clock.now_iso()
+    rows = _student_rows(students, applications)
+    stats = parsing.summarize_applications(rows, students)
+    by_status = stats["by_status"]
+    by_final = stats["by_final"]
+    font = _korean_font_name()
+
+    title_style = ParagraphStyle("susi_pdf_title", fontName=font, fontSize=16, leading=20,
+                                 textColor=colors.HexColor("#16213A"), spaceAfter=2)
+    sub_style = ParagraphStyle("susi_pdf_sub", fontName=font, fontSize=8.5, leading=12,
+                               textColor=colors.HexColor("#475569"))
+    stat_style = ParagraphStyle("susi_pdf_stat", fontName=font, fontSize=9.5, leading=13,
+                                textColor=colors.HexColor("#92400E"))
+    th_style = ParagraphStyle("susi_pdf_th", fontName=font, fontSize=8, leading=10,
+                              textColor=colors.white, alignment=TA_CENTER)
+    td_center = ParagraphStyle("susi_pdf_tdc", fontName=font, fontSize=7.5, leading=9.5,
+                               textColor=colors.HexColor("#1F2937"), alignment=TA_CENTER, wordWrap="CJK")
+    td_left = ParagraphStyle("susi_pdf_tdl", fontName=font, fontSize=7.5, leading=9.5,
+                             textColor=colors.HexColor("#1F2937"), alignment=TA_LEFT, wordWrap="CJK")
+    td_bold = ParagraphStyle("susi_pdf_tdb", parent=td_left, textColor=colors.HexColor("#0F172A"))
+    td_muted = ParagraphStyle("susi_pdf_tdm", parent=td_center, textColor=colors.HexColor("#94A3B8"))
+
+    def _status_style(code: str) -> ParagraphStyle:
+        return ParagraphStyle(f"susi_pdf_st_{code or 'none'}", parent=td_center,
+                              textColor=colors.HexColor(_pdf_status_color(code)))
+
+    def _final_style(code: str) -> ParagraphStyle:
+        return ParagraphStyle(f"susi_pdf_fe_{code or 'none'}", parent=td_center,
+                              textColor=colors.HexColor(_pdf_final_color(code)))
+
+    story: list = [Paragraph(xml_escape(str(title)), title_style)]
+    story.append(Paragraph(xml_escape(
+        f"기준: {clock.fmt_full(stamp)} (한국 시각) · 학생 {int(stats['students'])}명 · 지원 {int(stats['applications'])}건 · "
+        f"입력완료 {int(stats['entered'])}건 ({stats['entered_pct']}%)"
+    ), sub_style))
+    story.append(Paragraph(xml_escape(
+        f"합격 {by_status[STATUS_PASS]} · 추합 {by_status[STATUS_EXTRA]} · 예비 {by_status[STATUS_WAIT]} · "
+        f"불합격 {by_status[STATUS_FAIL]} · 미입력 {by_status[STATUS_NONE]} · "
+        f"최종등록 {by_final[FINAL_ENROLL]} · 등록포기 {by_final[FINAL_DECLINE]} · 미정 {by_final[FINAL_NONE]}"
+    ), stat_style))
+    story.append(Spacer(1, 5 * mm))
+
+    if not rows:
+        story.append(Paragraph(xml_escape("표시할 지원 건이 없습니다."), td_left))
+    else:
+        data: list[list] = [[Paragraph(xml_escape(h), th_style) for h in PDF_COLS]]
+        for r in rows:
+            seq = int(r.get("seq") or 0)
+            grade = r.get("grade")
+            grade_txt = f"{float(grade):.2f}" if grade not in (None, "") else "—"
+            status = r.get("status") if r.get("status") in STATUS_LABELS else STATUS_NONE
+            final = r.get("final_enroll") if r.get("final_enroll") in FINAL_LABELS else FINAL_NONE
+            wait = str(r.get("waitlist_no") or "").strip() if status in (STATUS_WAIT, STATUS_EXTRA) else ""
+            data.append([
+                Paragraph(xml_escape(str(seq)), td_center),
+                Paragraph(xml_escape(str(r.get("name") or "")), td_bold),
+                Paragraph(xml_escape(str(r.get("school") or "")), td_center),
+                Paragraph(xml_escape(grade_txt), td_muted if grade_txt == "—" else td_center),
+                Paragraph(xml_escape(str(r.get("university") or "")), td_bold),
+                Paragraph(xml_escape(str(r.get("track") or "")), td_left),
+                Paragraph(xml_escape(str(r.get("department") or "")), td_left),
+                Paragraph(xml_escape(STATUS_LABELS[status]), _status_style(status)),
+                Paragraph(xml_escape(wait or "—"), td_center if wait else td_muted),
+                Paragraph(xml_escape(FINAL_LABELS[final]), _final_style(final)),
+            ])
+        table = Table(data, colWidths=[w * mm for w in PDF_COL_WIDTHS_MM], repeatRows=1, hAlign="LEFT")
+        table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#16213A")),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#CBD5E1")),
+            ("LINEBELOW", (0, 0), (-1, 0), 0.8, colors.HexColor("#16213A")),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F3F6FB")]),
+            ("TOPPADDING", (0, 0), (-1, -1), 2.5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
+            ("LEFTPADDING", (0, 0), (-1, -1), 3),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+        ]))
+        story.append(table)
+
+    def _on_page(canvas, doc_) -> None:
+        canvas.saveState()
+        page_w, _ = doc_.pagesize
+        canvas.setFont(font, 7.5)
+        canvas.setFillColor(colors.HexColor("#94A3B8"))
+        canvas.drawString(14 * mm, 7.5 * mm, f"{title} · 기준 {clock.fmt_full(stamp)} (한국 시각)")
+        canvas.drawRightString(page_w - 14 * mm, 7.5 * mm, f"{doc_.page}")
+        canvas.restoreState()
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=landscape(A4),
+        leftMargin=14 * mm,
+        rightMargin=14 * mm,
+        topMargin=11 * mm,
+        bottomMargin=14 * mm,
+        title=title,
+        author="횡성인재육성관 수시 결과 입력 앱",
+    )
+    doc.build(story, onFirstPage=_on_page, onLaterPages=_on_page)
+    return buf.getvalue()
+
+
+def validate_pdf(data: bytes) -> dict:
+    """PDF 바이트의 기본 무결성 점검 — 헤더·끝 표시·쪽 수."""
+    out: dict[str, Any] = {"ok": False, "pages": 0, "errors": []}
+    if not isinstance(data, (bytes, bytearray)) or not bytes(data).startswith(b"%PDF-"):
+        out["errors"].append("PDF 헤더(%PDF-)가 없습니다.")
+        return out
+    raw = bytes(data)
+    if b"%%EOF" not in raw[-2048:]:
+        out["errors"].append("PDF 끝 표시(%%EOF)가 없습니다.")
+    pages = len(re.findall(rb"/Type\s*/Page(?![a-zA-Z])", raw))
+    out["pages"] = pages
+    if pages <= 0:
+        out["errors"].append("페이지가 없습니다.")
+    out["ok"] = not out["errors"]
+    return out

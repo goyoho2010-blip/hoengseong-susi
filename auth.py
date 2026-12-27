@@ -1,8 +1,10 @@
 """본인 확인 도구 — 개인 비밀번호 해시(PBKDF2-SHA256), 토큰, 시도 횟수 제한.
 
 - 비밀번호는 DB에 원문으로 저장하지 않는다: 무작위 솔트 + PBKDF2-HMAC-SHA256 해시.
-- 개인 비밀번호는 6자리 대문자·숫자(혼동 문자 O·0·I·1 제외)로 자동 발급한다.
+- 개인 비밀번호는 **숫자 4자리**로 자동 발급한다(학생·원장님이 입력·전달하기 쉽게).
+  예전에 발급한 6자리 영문·숫자 비밀번호의 해시도 그대로 검증된다(하위 호환).
 - 개인 링크 토큰은 추측할 수 없는 난수(hex 16자리).
+  공통 주소 로그인에서는 토큰 없이 학교·이름·비밀번호만으로 본인을 찾는다.
 - 학교·이름 비교는 공백 제거·대소문자 무시로 관대하게, 비교 자체는 상수 시간으로 한다.
 """
 
@@ -16,9 +18,13 @@ import threading
 import time
 from typing import Any, Callable, Mapping
 
-# 혼동 문자 O, 0, I, 1 제외 → 24글자 + 8숫자 = 32가지
-PASSWORD_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-PASSWORD_LENGTH = 6
+# 기본: 숫자 4자리 (0~9, 앞자리 0 도 허용 → 문자열로 다룬다)
+PASSWORD_DIGITS = "0123456789"
+PASSWORD_LENGTH = 4
+# 예전 6자리 비밀번호(하위 호환 검증용): 혼동 문자 O, 0, I, 1 제외 → 24글자 + 8숫자 = 32가지
+LEGACY_PASSWORD_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+LEGACY_PASSWORD_LENGTH = 6
+PASSWORD_ALPHABET = LEGACY_PASSWORD_ALPHABET  # 옛 이름(외부 호환)
 PBKDF2_ITERATIONS = 120_000
 HASH_SCHEME = "pbkdf2_sha256"
 SALT_BYTES = 16
@@ -36,9 +42,9 @@ def normalize_password(value: Any) -> str:
 
 
 def generate_password(length: int = PASSWORD_LENGTH, rng: Callable[[int], Any] | None = None) -> str:
-    """혼동 문자를 뺀 6자리 영숫자 비밀번호."""
+    """숫자 4자리 비밀번호(기본). length 를 주면 그 길이의 숫자 비밀번호."""
     chooser = rng or secrets.choice
-    return "".join(chooser(PASSWORD_ALPHABET) for _ in range(length))
+    return "".join(chooser(PASSWORD_DIGITS) for _ in range(length))
 
 
 def generate_token(nbytes: int = TOKEN_BYTES) -> str:
@@ -47,11 +53,12 @@ def generate_token(nbytes: int = TOKEN_BYTES) -> str:
 
 
 def is_wellformed_password(password: str) -> bool:
-    return (
-        isinstance(password, str)
-        and len(password) == PASSWORD_LENGTH
-        and all(ch in PASSWORD_ALPHABET for ch in password)
-    )
+    """새 4자리 숫자 비번이거나, 예전에 발급한 6자리 영숫자 비번이면 True."""
+    if not isinstance(password, str):
+        return False
+    if len(password) == PASSWORD_LENGTH:
+        return all(ch in PASSWORD_DIGITS for ch in password)
+    return len(password) == LEGACY_PASSWORD_LENGTH and all(ch in LEGACY_PASSWORD_ALPHABET for ch in password)
 
 
 def hash_password(

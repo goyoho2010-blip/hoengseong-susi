@@ -82,6 +82,86 @@ def test_attempt_login_rejects_inactive(tmp_path):
     assert not out.ok
 
 
+# ── 공통 주소 로그인 (토큰 없이 학교·이름·비번 4자리) ────────────────────
+def test_attempt_login_common_success_with_4digit_password(tmp_path):
+    import db
+
+    store = db.Store(data_path=tmp_path / "t.sqlite")
+    public, pw = store.create_student(seq=1, school="가람고", name="홍길동", password="0421")
+    assert pw == "0421"
+    now = [100.0]
+    lim = auth.LoginLimiter(clock=lambda: now[0])
+
+    # 빈 칸은 실패 횟수에 넣지 않는다
+    blank = student_view.attempt_login_common(store, "", "", "", lim)
+    assert not blank.ok and "모두 입력" in blank.message
+    assert lim.remaining_attempts(student_view._identity_key("가람고", "홍길동")) == 5
+
+    # 학교는 '가람고등학교'·공백, 이름은 띄어쓰기, 비번은 앞자리 0 그대로 해도 통한다
+    ok = student_view.attempt_login_common(store, "가람 고등학교", " 홍 길 동 ", "0421", lim)
+    assert ok.ok and ok.student and ok.student["id"] == public["id"]
+    assert ok.student["name"] == "홍길동" and ok.student["school"] == "가람고"
+    for secret in ("password_hash", "password_salt", "password_iter", "password"):
+        assert secret not in ok.student
+    assert store.get_student(public["id"])["last_login_at"]  # 접속 기록
+
+    # 틀린 비번 → 남은 시도 감소, 어느 항목이 틀렸는지 알려 주지 않는다
+    bad = student_view.attempt_login_common(store, "가람고", "홍길동", "0422", lim)
+    assert not bad.ok and bad.remaining == 4 and "남은 시도 4회" in bad.message
+    # 없는 학생도 같은 말·같은 남은 시도 수
+    unknown = student_view.attempt_login_common(store, "가람고", "없는사람", "0421", lim)
+    assert not unknown.ok and unknown.remaining == 4
+
+    # 예전 6자리 비번(해시)도 그대로 로그인된다(하위 호환)
+    old, _ = store.create_student(seq=2, school="나래고", name="김하늘", password="AB23CD")
+    legacy = student_view.attempt_login_common(store, "나래고", "김하늘", "ab23cd", lim)
+    assert legacy.ok and legacy.student["id"] == old["id"]
+
+
+def test_attempt_login_common_locks_after_five(tmp_path):
+    import db
+
+    store = db.Store(data_path=tmp_path / "t.sqlite")
+    store.create_student(seq=1, school="가람고", name="홍길동", password="0421")
+    now = [0.0]
+    lim = auth.LoginLimiter(clock=lambda: now[0])
+    for i in range(4):
+        out = student_view.attempt_login_common(store, "가람고", "홍길동", "9999", lim)
+        assert not out.ok and out.remaining == 4 - i
+    fifth = student_view.attempt_login_common(store, "가람고", "홍길동", "9999", lim)
+    assert not fifth.ok and fifth.remaining == 0 and fifth.locked_seconds > 0
+    # 잠긴 동안에는 맞는 비번도 거부
+    locked = student_view.attempt_login_common(store, "가람고", "홍길동", "0421", lim)
+    assert not locked.ok and locked.locked_seconds > 0 and "잠" in locked.message
+    # 다른 학생은 영향 없다
+    other, _ = store.create_student(seq=2, school="나래고", name="김하늘", password="1234")
+    assert student_view.attempt_login_common(store, "나래고", "김하늘", "1234", lim).ok
+    # 15분 뒤에는 다시 통한다
+    now[0] += 901
+    after = student_view.attempt_login_common(store, "가람고", "홍길동", "0421", lim)
+    assert after.ok
+
+
+def test_attempt_login_common_rejects_inactive_and_ambiguous(tmp_path):
+    import db
+
+    store = db.Store(data_path=tmp_path / "t.sqlite")
+    a, _ = store.create_student(seq=1, school="가람고", name="홍길동", password="0421")
+    lim = auth.LoginLimiter()
+    store.set_active(a["id"], False)
+    assert not student_view.attempt_login_common(store, "가람고", "홍길동", "0421", lim).ok
+
+    # 같은 학교·이름 2명 — 비번까지 맞는 한 명만 통과(동명이인 방지)
+    store.create_student(seq=2, school="나래고", name="김하늘", password="1111")
+    store.create_student(seq=3, school="나래고", name="김하늘", password="2222")
+    lim2 = auth.LoginLimiter()
+    first = student_view.attempt_login_common(store, "나래고", "김하늘", "1111", lim2)
+    second = student_view.attempt_login_common(store, "나래고", "김하늘", "2222", lim2)
+    assert first.ok and second.ok and first.student["id"] != second.student["id"]
+    # 비번이 둘 다와 맞지 않으면 실패
+    assert not student_view.attempt_login_common(store, "나래고", "김하늘", "3333", lim2).ok
+
+
 # ── HTML·등급 미노출 ───────────────────────────────────────────────────────
 def test_student_html_escapes(seeded_store):
     store, _ = seeded_store
@@ -98,7 +178,27 @@ def test_student_html_escapes(seeded_store):
     assert "5건" in header and "2건" in header
 
     login = student_view.login_hero_html()
-    assert "개인 비밀번호" in login
+    assert "비밀번호 4자리" in login
+    common = student_view.common_login_hero_html()
+    assert "비밀번호 4자리" in common and "대학지원현황표" in common
+    # 공통 로그인 화면에는 이름 목록 같은 다른 학생 정보가 들어가지 않는다
+    assert "홍길동" not in common
+
+
+def test_student_view_login_wording_is_4digit_and_not_6digit():
+    src = open(student_view.__file__, encoding="utf-8").read()
+    assert "비밀번호 4자리" in src
+    assert "6자리" not in src
+    assert "개인 링크로 접속해 주세요" not in src  # 공통 주소 차단 화면 제거
+
+
+def test_common_login_uses_db_school_list_not_names(seeded_store):
+    """공통 주소 로그인에 쓰는 학교 목록은 학교 이름만 — 학생 이름은 섞여 들어오지 않는다."""
+    store, _ = seeded_store
+    schools = store.list_schools()
+    assert schools
+    names = [s["name"] for s in store.list_students()]
+    assert not (set(schools) & set(names))
 
 
 def test_student_view_never_receives_or_renders_grade(seeded_store):
@@ -204,3 +304,15 @@ def test_admin_login_error():
     lim = auth.LoginLimiter()
     assert "ADMIN_PASSWORD" in admin_view.admin_login_error("", lim)
     assert admin_view.admin_login_error("secret", lim) is None
+
+
+def test_bulk_pw_rows_for_distribution_sheet():
+    issued = [
+        {"id": "s02", "seq": 2, "school": "나래고", "name": "김하늘", "token": "tok2", "password": "4821", "password_hash": "x"},
+        {"id": "s01", "seq": 1, "school": "가람고", "name": "홍길동", "token": "tok1", "password": "0421", "password_hash": "y"},
+    ]
+    rows = admin_view.bulk_pw_rows(issued)
+    assert [r["seq"] for r in rows] == [1, 2]
+    assert rows[0] == {"seq": 1, "school": "가람고", "name": "홍길동", "token": "tok1", "password": "0421"}
+    for r in rows:
+        assert set(r) == {"seq", "school", "name", "token", "password"}

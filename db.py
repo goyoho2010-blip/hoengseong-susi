@@ -366,6 +366,51 @@ class Store:
             ).fetchone()
         return _auth_student(dict(row)) if row else None
 
+    def list_schools(self) -> list[str]:
+        """로그인 화면 학교 드롭다운용 — 활성 학생이 다니는 학교 이름만(이름 등은 내보내지 않는다)."""
+        if self.mode == "supabase":
+            rows = self.sb.select(STUDENT_TABLE, ["school"], filters={"active": "eq.true"})
+            names = {str(r.get("school") or "").strip() for r in rows}
+        else:
+            with self._conn() as conn:
+                rows = conn.execute("SELECT DISTINCT school FROM susi_2027_students WHERE active = 1").fetchall()
+            names = {str(r["school"] or "").strip() for r in rows}
+        names.discard("")
+        return sorted(names)
+
+    def _active_students_auth(self) -> list[dict]:
+        """활성 학생 전원의 로그인 검증용 행(해시 포함). 서버 내부에서만 쓰고 화면에 내보내지 않는다."""
+        if self.mode == "supabase":
+            rows = self.sb.select(STUDENT_TABLE, STUDENT_AUTH_COLUMNS, filters={"active": "eq.true"})
+            return [_auth_student(r) for r in rows]
+        with self._conn() as conn:
+            rows = conn.execute(
+                f"SELECT {', '.join(STUDENT_AUTH_COLUMNS)} FROM susi_2027_students WHERE active = 1 ORDER BY seq ASC, id ASC"
+            ).fetchall()
+        return [_auth_student(dict(r)) for r in rows]
+
+    def find_students_by_school_name(self, school: Any, name: Any) -> list[dict]:
+        """공통 주소 로그인용 — 학교·이름이 맞는 **활성** 학생 전부(해시 포함). 없으면 [].
+
+        공백·대소문자·'고등학교/고' 표기 차이는 auth.normalize_* 로 맞춘다.
+        동명이인(같은 학교·이름 2명 이상)이면 둘 다 돌려주고, 비밀번호까지 맞는 한 명만 통과시킨다.
+        """
+        want_school = auth.normalize_school(school)
+        want_name = auth.normalize_name(name)
+        if not want_school or not want_name:
+            return []
+        return [
+            row
+            for row in self._active_students_auth()
+            if auth.normalize_school(row.get("school")) == want_school
+            and auth.normalize_name(row.get("name")) == want_name
+        ]
+
+    def find_student_by_school_name(self, school: Any, name: Any) -> dict | None:
+        """위 결과가 정확히 1명일 때만 그 학생(해시 포함). 0명이거나 동명이인이면 None."""
+        matches = self.find_students_by_school_name(school, name)
+        return matches[0] if len(matches) == 1 else None
+
     def get_student_auth(self, student_id: str) -> dict | None:
         if not student_id:
             return None
@@ -442,7 +487,7 @@ class Store:
         return token
 
     def reset_password(self, student_id: str) -> str:
-        """새 6자리 비번을 만들어 해시만 저장하고, 원문을 한 번 돌려준다(화면에 1회 표시용)."""
+        """새 4자리 숫자 비번을 만들어 해시만 저장하고, 원문을 한 번 돌려준다(화면에 1회 표시용)."""
         password = auth.generate_password()
         salt_hex, hash_hex, iterations = auth.hash_password(password)
         row = self._student_update(
@@ -452,6 +497,39 @@ class Store:
         if not row:
             raise StoreError("학생 정보를 찾을 수 없습니다.")
         return password
+
+    def reset_all_passwords(self) -> list[dict]:
+        """전체 학생의 비번을 4자리 숫자로 일괄 재발급한다(학생끼리 겹치지 않게).
+
+        DB에는 해시만 저장하고, 원문은 이 호출의 반환값(화면 1회 표시·배포용 엑셀)에만 담는다.
+        돌려주는 각 항목: 공개 학생 정보 + 'password' (원문).
+        """
+        students = sorted(self.list_students(), key=lambda s: int(s.get("seq") or 0))
+        if not students:
+            raise StoreError("등록된 학생이 없습니다.")
+        used: set[str] = set()
+        issued: list[dict] = []
+        for s in students:
+            password = ""
+            for _ in range(200):
+                candidate = auth.generate_password()
+                if candidate not in used:
+                    password = candidate
+                    break
+            if not password:
+                raise StoreError("겹치지 않는 새 비밀번호를 만들지 못했습니다. 다시 시도해 주세요.")
+            used.add(password)
+            salt_hex, hash_hex, iterations = auth.hash_password(password)
+            row = self._student_update(
+                s["id"],
+                {"password_salt": salt_hex, "password_hash": hash_hex, "password_iter": iterations},
+            )
+            if not row:
+                raise StoreError("학생 정보를 찾을 수 없습니다.")
+            item = dict(s)
+            item["password"] = password
+            issued.append(item)
+        return issued
 
     def create_student(
         self,

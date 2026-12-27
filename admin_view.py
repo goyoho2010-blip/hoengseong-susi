@@ -1,5 +1,5 @@
 """원장님 화면(?mode=admin) — 결과표 조회·필터·정렬, 학생별 요약, 직접 수정,
-엑셀·한글 다운로드, 학생·링크 관리(토큰/비번 재발급), 엑셀 일괄 업로드.
+엑셀(.xlsx)·한글(.hwpx)·PDF(.pdf) 다운로드, 학생·링크 관리(토큰/비번 재발급·전체 비번 4자리 일괄 재발급), 엑셀 일괄 업로드.
 
 비밀번호(ADMIN_PASSWORD)는 st.secrets → 환경변수 순서로 읽고, 미설정이면 fail-closed(로그인 불가).
 """
@@ -321,6 +321,83 @@ def admin_login_error(admin_password: str, limiter: auth.LoginLimiter) -> str | 
 
 
 # ════════════════════════════════════════════════════════════════════════
+# 전체 비번 4자리 일괄 재발급
+# ════════════════════════════════════════════════════════════════════════
+BULK_PW_KEY = "admin_bulk_pw"
+
+
+def bulk_pw_rows(issued: Iterable[Mapping[str, Any]]) -> list[dict]:
+    """일괄 재발급 결과 → 배포표 행(연번·학교·이름·토큰·비밀번호)."""
+    return [
+        {
+            "seq": int(r.get("seq") or 0),
+            "school": r.get("school") or "",
+            "name": r.get("name") or "",
+            "token": r.get("token") or "",
+            "password": r.get("password") or "",
+        }
+        for r in sorted(issued, key=lambda x: int(x.get("seq") or 0))
+    ]
+
+
+def _render_bulk_password_reset(store, base_url: str) -> None:
+    """전체 학생 비번 4자리 일괄 재발급 — 확인 체크 → 실행 → 4자리 비번 배포표(.xlsx) 즉시 내려받기."""
+    st.markdown('<div class="section-title">🔁 전체 비번 4자리 일괄 재발급</div>', unsafe_allow_html=True)
+    st.markdown(
+        '<div class="hint">예전 6자리 비번을 쓰고 있다면 여기서 <b>한 번에 4자리 숫자 비번</b>으로 바꿀 수 있습니다. '
+        "누르는 즉시 <b>모든 학생의 기존 비번은 사용할 수 없게</b> 되고, 새 4자리 비번이 담긴 배포표(.xlsx)를 바로 내려받을 수 있습니다. "
+        "(새 비번은 서로 겹치지 않게 발급되며, 화면에는 한 번만 보입니다.)</div>",
+        unsafe_allow_html=True,
+    )
+    issued = st.session_state.get(BULK_PW_KEY)
+    if issued:
+        st.success(
+            f"전체 학생 {len(issued)}명의 비밀번호를 4자리 숫자로 새로 발급했습니다. 기존 비밀번호는 이제 통하지 않습니다. "
+            "아래 표·엑셀을 지금 받아 두세요 — 이 화면을 벗어나면 다시 볼 수 없습니다."
+        )
+        disp = pd.DataFrame(
+            [
+                {"연번": r["seq"], "학교": r["school"], "이름": r["name"], "비밀번호(4자리)": r["password"],
+                 "공통주소": (base_url or "").rstrip("/")}
+                for r in issued
+            ]
+        )
+        st.dataframe(disp, hide_index=True, width="stretch")
+        try:
+            dist_bytes = exports.build_distribution_xlsx(bulk_pw_rows(issued), base_url=base_url)
+        except Exception as exc:  # noqa: BLE001
+            st.error(f"배포표를 만들지 못했습니다: {exc}")
+        else:
+            st.download_button(
+                "📥 4자리 비번·공통주소 배포표(.xlsx) 내려받기",
+                data=dist_bytes,
+                file_name=f"2027_횡성인재_수시_비번_공통주소_배포표_{clock.timestamp_slug()}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                type="primary",
+                key="dl_bulk_pw_xlsx",
+            )
+        if st.button("확인 · 비번 지우기", key="admin_clear_bulk_pw"):
+            st.session_state.pop(BULK_PW_KEY, None)
+            st.rerun()
+        return
+
+    confirm = st.checkbox(
+        "전체 학생의 비밀번호를 4자리 숫자로 다시 발급합니다 (기존 비밀번호는 바로 사용할 수 없게 됩니다)",
+        key="admin_confirm_bulk_pw",
+    )
+    if st.button("🔁 전체 비번 4자리 일괄 재발급", key="admin_bulk_reset_pw", type="primary", disabled=not confirm):
+        with st.spinner("전체 학생 비밀번호를 4자리로 새로 발급하는 중…"):
+            try:
+                issued = store.reset_all_passwords()
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"비밀번호를 일괄 재발급하지 못했습니다: {exc}")
+            else:
+                st.session_state[BULK_PW_KEY] = bulk_pw_rows(issued)
+                st.session_state.pop("admin_flash_pw", None)
+                st.rerun()
+
+
+# ════════════════════════════════════════════════════════════════════════
 # 캐시된 내보내기
 # ════════════════════════════════════════════════════════════════════════
 @st.cache_data(show_spinner=False, ttl=120)
@@ -331,6 +408,11 @@ def _cached_results_xlsx(students: list[dict], applications: list[dict]) -> byte
 @st.cache_data(show_spinner=False, ttl=120)
 def _cached_results_hwpx(students: list[dict], applications: list[dict]) -> bytes:
     return exports.build_results_hwpx(students, applications)
+
+
+@st.cache_data(show_spinner=False, ttl=120)
+def _cached_results_pdf(students: list[dict], applications: list[dict]) -> bytes:
+    return exports.build_result_pdf(students, applications)
 
 
 @st.cache_data(show_spinner=False, ttl=120)
@@ -589,7 +671,13 @@ def render(store, admin_password: str, limiter: auth.LoginLimiter, base_url: str
         except Exception as exc:  # noqa: BLE001
             st.error(f"파일을 만들지 못했습니다: {exc}")
         else:
-            d1, d2 = st.columns(2)
+            try:
+                pdf_bytes = _cached_results_pdf(students, applications)
+                pdf_check = exports.validate_pdf(pdf_bytes)
+            except Exception as exc:  # noqa: BLE001
+                pdf_bytes, pdf_check = None, {"ok": False, "pages": 0, "errors": [str(exc)]}
+
+            d1, d2, d3 = st.columns(3)
             with d1:
                 st.download_button(
                     "📥 엑셀(.xlsx) 내려받기",
@@ -618,13 +706,39 @@ def render(store, admin_password: str, limiter: auth.LoginLimiter, base_url: str
                     )
                 else:
                     st.error("HWPX 무결성 문제: " + "; ".join(hwpx_check.get("errors", [])))
+            with d3:
+                if pdf_bytes:
+                    st.download_button(
+                        "📥 PDF(.pdf) 내려받기",
+                        data=pdf_bytes,
+                        file_name=f"2027_횡성인재_수시_결과_{stamp}.pdf",
+                        mime="application/pdf",
+                        type="primary",
+                        width="stretch",
+                        key="dl_result_pdf",
+                    )
+                    if pdf_check.get("ok"):
+                        st.caption(
+                            f"{len(pdf_bytes) / 1024:.0f} KB · A4 가로 · {pdf_check.get('pages', 0)}쪽 · 머리행 매 쪽 반복 · "
+                            "한글 글꼴 내장 — 인쇄·저장용"
+                        )
+                    else:
+                        st.error("PDF 무결성 문제: " + "; ".join(pdf_check.get("errors", [])))
+                else:
+                    st.error("PDF를 만들지 못했습니다: " + "; ".join(pdf_check.get("errors", [])))
 
     # ══════════════════════ 학생·링크 관리 ══════════════════════
     with tab_links:
         st.markdown(
             '<div class="hint">초기 비번은 DB에 <b>솔트 해시(PBKDF2)</b>로만 저장되어 이 화면에서 다시 볼 수 없습니다. '
+            "학생은 <b>공통 주소</b>로 들어가 학교·이름·비밀번호(4자리)만 입력하면 본인 대학지원현황표가 열립니다. "
             "비번을 잊은 학생은 아래에서 <b>새 비번</b>을 발급해 전달하세요(새 비번은 발급 직후 한 번만 보입니다). "
             "개인링크는 <b>토큰</b>으로 만들어지며, 토큰을 새로 발급하면 기존에 보낸 링크는 곧바로 열리지 않습니다.</div>",
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            f'<div class="hint" style="margin-top:6px">공통 주소: <b>{(base_url or exports.DEFAULT_BASE_URL).rstrip("/")}</b> '
+            "— 학생은 여기로 들어가 학교·이름·비밀번호 4자리를 입력합니다.</div>",
             unsafe_allow_html=True,
         )
         stats_sig = __import__("json").dumps(
@@ -643,6 +757,8 @@ def render(store, admin_password: str, limiter: auth.LoginLimiter, base_url: str
                 key="dl_links_xlsx",
             )
         st.markdown(links_table_html(ordered_students, summary_by_id), unsafe_allow_html=True)
+
+        _render_bulk_password_reset(store, base_url)
 
         if ordered_students:
             ids = [s["id"] for s in ordered_students]
@@ -723,7 +839,7 @@ def render(store, admin_password: str, limiter: auth.LoginLimiter, base_url: str
         st.markdown(
             '<div class="hint">원천 엑셀(<b>Sheet1</b> 형식: 성명·학교·대학별 등급·대학·전형·학과·합격/불합/예비번호·예비번호·최종등록)을 올리면 '
             "학생·지원 건을 명부와 맞춰 반영합니다. 학생은 <b>(학교, 이름)</b>, 지원 건은 <b>(학생, 대학, 전형, 학과)</b>로 맞춥니다. "
-            "새 학생은 새 토큰·새 6자리 비번이 발급되어 <b>반영 직후 한 번만</b> 표시됩니다.</div>",
+            "새 학생은 새 토큰·새 4자리 비번이 발급되어 <b>반영 직후 한 번만</b> 표시됩니다.</div>",
             unsafe_allow_html=True,
         )
 

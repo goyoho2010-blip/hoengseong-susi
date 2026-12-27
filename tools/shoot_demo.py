@@ -55,7 +55,7 @@ def main() -> None:
         # ── 2) 학생 입력 화면 ─────────────────────────────────────────
         page.get_by_label("학교", exact=True).fill(stu["school"])
         page.get_by_label("이름", exact=True).fill(stu["name"])
-        page.get_by_label("개인 비밀번호 (6자리)", exact=True).fill(stu["password"])
+        page.get_by_label("비밀번호 4자리", exact=True).fill(stu["password"])
         page.get_by_role("button", name="본인 확인하고 들어가기").click()
         page.get_by_text("마지막 저장", exact=False).first.wait_for(timeout=30000)
         time.sleep(1.5)

@@ -1,4 +1,8 @@
-"""학생 개인 화면 — 개인 링크(?t=토큰) + 학교·이름·개인 비번 3종 확인 → 본인 지원 건 카드 입력.
+"""학생 화면 — 공통 주소(또는 개인 링크 ?t=토큰)에서 학교·이름·비밀번호 4자리 확인 → 본인 대학지원현황표.
+
+- 기본 주소(`https://26-7-susi.streamlit.app`)로 들어오면 **학교 · 이름 · 비밀번호(4자리)** 만 입력한다.
+  같은 학교·이름이 여러 명이면 비밀번호까지 맞는 한 명만 통과한다(동명이인 방지).
+- `?t=<토큰>` 개인 링크도 하위 호환으로 계속 동작한다(토큰 + 학교·이름·비번 3종 확인).
 
 ⚠️ 이 화면이 받는 지원 건은 `db.STUDENT_APP_COLUMNS` 뿐이며 **대학별 등급(grade)은 들어오지 않는다.**
    화면에 그리는 모든 동적 문자열은 html.escape 로 감싼다.
@@ -6,6 +10,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 from dataclasses import dataclass
 from html import escape
@@ -37,9 +42,13 @@ ADMIN_VISIBLE_KEYS = ("st_", "wl_", "fe_", "memo_", "sv_")
 
 
 def _token_key(token: str) -> str:
-    import hashlib
-
     return "stu:" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:20]
+
+
+def _identity_key(school: Any, name: Any) -> str:
+    """공통 로그인 시도 제한 키 — 학교·이름(정규화)마다 따로 센다."""
+    raw = auth.normalize_school(school) + "|" + auth.normalize_name(name)
+    return "id:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
 
 
 @dataclass
@@ -96,6 +105,51 @@ def attempt_login(store, token: str, school: Any, name: Any, password: Any, limi
     )
 
 
+def attempt_login_common(store, school: Any, name: Any, password: Any, limiter: auth.LoginLimiter) -> LoginOutcome:
+    """공통 주소 로그인 — 토큰 없이 학교·이름·비밀번호만으로 본인을 찾는다(시도 제한 포함).
+
+    · 활동 중지(active=false) 학생은 찾지 않는다.
+    · 같은 학교·이름이 여러 명이면 비밀번호까지 맞는 한 명일 때만 통과한다(동명이인 방지).
+    · 어느 항목이 틀렸는지는 알려 주지 않는다.
+    """
+    key = _identity_key(school, name)
+    locked = limiter.locked_seconds(key)
+    if locked > 0:
+        return LoginOutcome(
+            False,
+            message=f"연속으로 여러 번 틀려 잠시 잠겼습니다. 약 {max(1, locked // 60)}분 뒤에 다시 시도해 주세요.",
+            locked_seconds=locked,
+        )
+    if not str(school or "").strip() or not str(name or "").strip() or not str(password or "").strip():
+        return LoginOutcome(False, message="학교·이름·비밀번호 4자리를 모두 입력해 주세요.")
+
+    candidates = store.find_students_by_school_name(school, name)
+    if not candidates:
+        # 없는 학생이어도 같은 시간(해시 1회)을 쓰도록 해 존재 여부를 응답 시간으로 알 수 없게 한다
+        auth.hash_password(password)
+    matched = [s for s in candidates if auth.check_student_credentials(s, school, name, password)]
+    if len(matched) == 1:
+        student = matched[0]
+        limiter.reset(key)
+        store.mark_login(student["id"])
+        return LoginOutcome(True, student=_safe_student(student))
+
+    remaining = limiter.register_failure(key)
+    if remaining <= 0:
+        lock = limiter.locked_seconds(key)
+        return LoginOutcome(
+            False,
+            message=f"5회 연속 실패로 {max(1, lock // 60)}분 동안 잠겼습니다. 잠시 후 다시 시도해 주세요.",
+            locked_seconds=lock,
+            remaining=0,
+        )
+    return LoginOutcome(
+        False,
+        message=f"입력하신 학교·이름·비밀번호가 맞지 않습니다. (남은 시도 {remaining}회)",
+        remaining=remaining,
+    )
+
+
 def _clear_widget_state() -> None:
     for key in list(st.session_state.keys()):
         if isinstance(key, str) and key.startswith(ADMIN_VISIBLE_KEYS):
@@ -103,24 +157,24 @@ def _clear_widget_state() -> None:
 
 
 # ── HTML 조각(테스트 가능한 순수 함수) ───────────────────────────────────
+def common_login_hero_html() -> str:
+    return (
+        '<div class="login-hero">'
+        '<p class="lh-kicker">횡성인재육성관 · 2027학년도 수시</p>'
+        "<h2>수시 결과 입력</h2>"
+        '<p class="lh-sub">학교 · 이름 · 비밀번호 4자리를 입력하면<br>'
+        "본인의 <b>대학지원현황표</b>가 열립니다.</p>"
+        "</div>"
+    )
+
+
 def login_hero_html() -> str:
     return (
         '<div class="login-hero">'
         '<p class="lh-kicker">횡성인재육성관 · 2027학년도 수시</p>'
         "<h2>수시 결과 입력</h2>"
         '<p class="lh-sub">안내받은 <b>개인 링크</b>로 들어오셨습니다.<br>'
-        "본인 확인을 위해 <b>학교 · 이름 · 개인 비밀번호</b>를 입력해 주세요.</p>"
-        "</div>"
-    )
-
-
-def invalid_link_html() -> str:
-    return (
-        '<div class="login-hero">'
-        '<p class="lh-kicker">횡성인재육성관 · 2027학년도 수시</p>'
-        "<h2>개인 링크로 접속해 주세요</h2>"
-        '<p class="lh-sub">이 주소만으로는 열 수 없습니다.<br>'
-        "원장님이 보내 드린 <b>개인 링크(주소 전체)</b>를 눌러 들어와 주세요.</p>"
+        "본인 확인을 위해 <b>학교 · 이름 · 비밀번호 4자리</b>를 입력해 주세요.</p>"
         "</div>"
     )
 
@@ -133,7 +187,7 @@ def student_header_html(student: Mapping[str, Any], total: int, entered: int) ->
     return (
         '<div class="hero">'
         "<div>"
-        '<p class="hero-kicker">2027학년도 수시 결과 입력</p>'
+        '<p class="hero-kicker">2027학년도 수시 · 내 대학지원현황표</p>'
         f'<h2>{name}<span class="hero-school">{school}</span></h2>'
         f'<p class="hero-sub">지원 <b>{total}건</b> 중 <b>{entered}건</b> 입력 완료 · 남은 {max(0, total - entered)}건</p>'
         f'<div class="prog"><i style="width:{pct}%"></i></div>'
@@ -181,23 +235,53 @@ def _status_summary(apps: list[Mapping[str, Any]]) -> tuple[int, int]:
 
 
 # ── 로그인 화면 ───────────────────────────────────────────────────────────
+LOGIN_WIDGET_KEYS = ("login_school", "login_school_sel", "login_name", "login_pw")
+
+
 def _render_login(store, token: str, limiter: auth.LoginLimiter) -> None:
-    st.markdown(login_hero_html(), unsafe_allow_html=True)
+    """토큰이 있으면 개인 링크 로그인, 없으면 공통 주소 로그인(학교·이름·비번 4자리)."""
+    common = not token
+    st.markdown(common_login_hero_html() if common else login_hero_html(), unsafe_allow_html=True)
+    schools: list[str] = store.list_schools() if common else []
     with st.form("susi_login_form", clear_on_submit=False):
-        school = st.text_input("학교", placeholder="예: 가람고", key="login_school", autocomplete="organization")
+        if common and schools:
+            # 공통 주소: 학교는 DB의 학교 이름(드롭다운)만 고르게 한다 — 학생 이름 목록은 절대 보여 주지 않는다
+            school = st.selectbox(
+                "학교",
+                options=schools,
+                index=None,
+                accept_new_options=True,
+                placeholder="학교를 고르세요 (목록에 없으면 직접 입력)",
+                key="login_school_sel",
+            )
+            school = str(school or "").strip()
+        else:
+            school = st.text_input("학교", placeholder="예: 가람고", key="login_school", autocomplete="organization")
         name = st.text_input("이름", placeholder="이름", key="login_name", autocomplete="name")
-        pw = st.text_input("개인 비밀번호 (6자리)", type="password", placeholder="영문·숫자 6자리", key="login_pw", autocomplete="current-password")
+        pw = st.text_input(
+            "비밀번호 4자리",
+            type="password",
+            placeholder="숫자 4자리",
+            max_chars=12,
+            key="login_pw",
+            autocomplete="current-password",
+        )
         submitted = st.form_submit_button("본인 확인하고 들어가기", type="primary", width="stretch")
     if submitted:
-        outcome = attempt_login(store, token, school, name, pw, limiter)
+        if common:
+            outcome = attempt_login_common(store, school, name, pw, limiter)
+        else:
+            outcome = attempt_login(store, token, school, name, pw, limiter)
         if outcome.ok and outcome.student:
             st.session_state[SESSION_KEY] = {"id": outcome.student["id"], "token": token}
             _clear_widget_state()
+            for k in LOGIN_WIDGET_KEYS:
+                st.session_state.pop(k, None)
             st.rerun()
         st.error(outcome.message or "본인 확인에 실패했습니다.")
     st.markdown(
-        '<div class="hint" style="margin-top:10px">비밀번호는 원장님이 보내 드린 6자리(영문·숫자)입니다. '
-        "링크가 열리지 않거나 비밀번호를 잊으셨다면 원장님께 알려 주세요.</div>",
+        '<div class="hint" style="margin-top:10px">비밀번호는 원장님이 안내한 <b>4자리 숫자</b>입니다. '
+        "학교가 목록에 없으면 직접 입력하고, 비밀번호를 잊으셨다면 원장님께 알려 주세요.</div>",
         unsafe_allow_html=True,
     )
 
@@ -315,8 +399,8 @@ def _render_apps(store, student: dict[str, Any], token: str) -> None:
         st.error(f"⚠️ {card_error}")
 
     st.markdown(
-        '<div class="hint" style="margin:6px 0 4px">카드마다 <b>결과</b>와 <b>최종등록</b>을 고르고 <b>변경사항 저장</b>을 눌러 주세요. '
-        "예비라면 <b>예비번호</b>도 적어 주세요. 결과가 바뀌면 같은 링크로 다시 들어와 고칠 수 있습니다.</div>",
+        '<div class="hint" style="margin:6px 0 4px">카드마다 <b>결과</b>(합격·불합격·추합·예비)와 <b>최종등록</b>을 고르고 <b>변경사항 저장</b>을 눌러 주세요. '
+        "예비라면 <b>예비번호</b>도 적어 주세요. 결과가 바뀌면 같은 주소로 다시 들어와 고칠 수 있습니다.</div>",
         unsafe_allow_html=True,
     )
 
@@ -351,13 +435,15 @@ def _render_apps(store, student: dict[str, Any], token: str) -> None:
             st.rerun()
 
     st.markdown(
-        '<div class="footnote">이 화면은 본인만 볼 수 있습니다. 다른 사람의 링크를 받았다면 로그아웃해 주세요.<br>'
+        '<div class="footnote">이 화면은 본인만 볼 수 있습니다. 공용 기기라면 꼭 <b>로그아웃</b>해 주세요.<br>'
         "입력한 내용은 원장님 화면의 최종 결과표에 바로 반영됩니다.</div>",
         unsafe_allow_html=True,
     )
     def _logout_callback() -> None:
         st.session_state.pop(SESSION_KEY, None)
         _clear_widget_state()
+        for k in LOGIN_WIDGET_KEYS:
+            st.session_state.pop(k, None)
 
     if st.button("로그아웃", key="student_logout_btn", width="stretch", on_click=_logout_callback):
         pass
@@ -365,21 +451,22 @@ def _render_apps(store, student: dict[str, Any], token: str) -> None:
 
 # ── 진입 ──────────────────────────────────────────────────────────────────
 def render(store, token: str, limiter: auth.LoginLimiter) -> None:
+    """공통 주소(토큰 없음)든 개인 링크(?t=토큰)든 같은 학생 화면으로 들어온다."""
     token = (token or "").strip()
-    if not token:
-        st.markdown(invalid_link_html(), unsafe_allow_html=True)
-        return
 
     session = st.session_state.get(SESSION_KEY)
     if session:
         student = store.get_student(session.get("id"))
-        token_ok = bool(student) and hmac.compare_digest(str(student.get("token") or ""), token)
-        if not token_ok or not student.get("active", True):
+        token_ok = True
+        if token:
+            # 개인 링크로 들어온 세션은 그 토큰이 바뀌면(재발급) 로그아웃된다. 공통 주소 로그인은 토큰과 무관.
+            token_ok = bool(student) and hmac.compare_digest(str(student.get("token") or ""), token)
+        if not student or not student.get("active", True) or not token_ok:
             st.session_state.pop(SESSION_KEY, None)
             _clear_widget_state()
             if student and not student.get("active", True):
-                st.warning("이 링크는 지금 사용이 중지되었습니다. 원장님께 문의해 주세요.")
-            elif not token_ok:
+                st.warning("이 계정은 지금 사용이 중지되었습니다. 원장님께 문의해 주세요.")
+            elif student and not token_ok:
                 st.warning("링크가 새로 바뀌었거나 로그인이 만료되었습니다. 받은 링크로 다시 본인 확인해 주세요.")
             session = None
 

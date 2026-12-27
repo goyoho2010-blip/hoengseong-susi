@@ -16,6 +16,7 @@ def test_issue_credentials(parsed_dummy):
     assert [c["student_id"] for c in creds] == [s["id"] for s in parsed_dummy.students]
     for c in creds:
         assert re.fullmatch(r"[0-9a-f]{16}", c["token"])
+        assert re.fullmatch(r"\d{4}", c["password"])
         assert auth.is_wellformed_password(c["password"])
         assert c["password"] not in (c["password_hash"], c["password_salt"])
         assert auth.verify_password(c["password"], c["password_salt"], c["password_hash"], c["password_iter"])

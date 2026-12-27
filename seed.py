@@ -20,7 +20,7 @@ def issue_credentials(
     token_factory: Callable[[], str] | None = None,
     password_factory: Callable[[], str] | None = None,
 ) -> list[dict]:
-    """학생마다 고유 토큰(16자리 hex)과 초기 비번(6자리, 혼동 문자 제외)을 발급한다.
+    """학생마다 고유 토큰(16자리 hex)과 초기 비번(숫자 4자리)을 발급한다.
 
     돌려주는 각 항목: student_id, seq, school, name, cohort, token, password,
                      password_salt, password_hash, password_iter

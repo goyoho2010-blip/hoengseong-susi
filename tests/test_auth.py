@@ -12,17 +12,45 @@ import auth
 def test_generate_password_rules():
     for _ in range(50):
         pw = auth.generate_password()
-        assert len(pw) == auth.PASSWORD_LENGTH == 6
-        assert all(ch in auth.PASSWORD_ALPHABET for ch in pw)
-        assert not (set(pw) & set("O0I1"))
-        assert re.fullmatch(r"[A-Z2-9]{6}", pw)
+        assert len(pw) == auth.PASSWORD_LENGTH == 4
+        assert all(ch in auth.PASSWORD_DIGITS for ch in pw)
+        assert re.fullmatch(r"\d{4}", pw)
         assert auth.is_wellformed_password(pw)
 
 
-def test_password_alphabet_has_no_confusables():
-    assert "O" not in auth.PASSWORD_ALPHABET and "I" not in auth.PASSWORD_ALPHABET
-    assert "0" not in auth.PASSWORD_ALPHABET and "1" not in auth.PASSWORD_ALPHABET
-    assert len(auth.PASSWORD_ALPHABET) == 32
+def test_generate_password_leading_zero_and_length():
+    # 앞자리 0 도 그대로 유지되는 문자열 비번
+    assert auth.generate_password(rng=lambda seq: seq[0]) == "0000"
+    pw6 = auth.generate_password(length=6)
+    assert len(pw6) == 6 and pw6.isdigit()
+
+
+def test_password_alphabet_and_legacy_compat():
+    assert auth.PASSWORD_DIGITS == "0123456789"
+    # 예전 6자리 비번(하위 호환) — 혼동 문자 O·0·I·1 제외 32가지
+    legacy = auth.LEGACY_PASSWORD_ALPHABET
+    assert "O" not in legacy and "I" not in legacy
+    assert "0" not in legacy and "1" not in legacy
+    assert len(legacy) == 32
+    assert auth.PASSWORD_ALPHABET == legacy
+    # 새 4자리·예전 6자리 모두 형식상 받아 준다
+    assert auth.is_wellformed_password("0421") is True
+    assert auth.is_wellformed_password("AB23CD") is True
+    assert auth.is_wellformed_password("421") is False
+    assert auth.is_wellformed_password("12ab") is False
+    assert auth.is_wellformed_password("123456") is False
+    assert auth.is_wellformed_password(None) is False
+
+
+def test_verify_password_accepts_four_digits_and_legacy_six():
+    salt, digest, iters = auth.hash_password("0421")
+    assert auth.verify_password("0421", salt, digest, iters) is True
+    assert auth.verify_password(" 0421 ", salt, digest, iters) is True
+    assert auth.verify_password("0422", salt, digest, iters) is False
+    # 예전 6자리 영숫자 해시도 그대로 통한다(내부에 길이 검사를 두지 않는다)
+    salt6, digest6, iters6 = auth.hash_password("AB23CD")
+    assert auth.verify_password("ab23cd", salt6, digest6, iters6) is True
+    assert auth.is_wellformed_password("AB23CD") is True
 
 
 def test_generate_token_format_and_uniqueness():

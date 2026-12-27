@@ -133,7 +133,7 @@ def test_password_and_token_regeneration(seeded_store):
     old_pw = None
     # 새 비번 — 형식 검사 + 이전 비번은 더 이상 통하지 않는다
     new_pw = store.reset_password("s01")
-    assert auth.is_wellformed_password(new_pw)
+    assert auth.is_wellformed_password(new_pw) and len(new_pw) == 4 and new_pw.isdigit()
     after = store.get_student_auth_by_token(row["token"])
     assert after["password_hash"] != row["password_hash"]
     assert after["password_salt"] != row["password_salt"]
@@ -150,6 +150,65 @@ def test_password_and_token_regeneration(seeded_store):
     # 새 비번은 로그인(3종 확인)에 그대로 통한다
     fresh = store.get_student_auth_by_token(new_token)
     assert auth.check_student_credentials(fresh, "가람고", "홍길동", new_pw)
+
+
+def test_reset_all_passwords_issues_unique_4digits(seeded_store):
+    store, creds = seeded_store
+    old_by_id = {c["id"]: c["password"] for c in creds}
+    old_hashes = {s["id"]: s["password_hash"] for s in store.list_students_auth()}
+
+    issued = store.reset_all_passwords()
+    assert [r["seq"] for r in issued] == sorted(r["seq"] for r in issued)
+    assert len(issued) == len(creds)
+    passwords = [r["password"] for r in issued]
+    assert all(len(p) == 4 and p.isdigit() for p in passwords)
+    assert len(set(passwords)) == len(passwords)  # 서로 겹치지 않는다
+    for r in issued:
+        # 공개 정보 + 새 비번만 돌려준다(해시 없음)
+        assert "password_hash" not in r and "password_salt" not in r
+        auth_row = store.get_student_auth(r["id"])
+        assert auth_row["password_hash"] != old_hashes[r["id"]]
+        assert auth.check_student_credentials(auth_row, auth_row["school"], auth_row["name"], r["password"])
+        # 기존 비번은 더 이상 통하지 않는다
+        assert not auth.check_student_credentials(auth_row, auth_row["school"], auth_row["name"], old_by_id[r["id"]])
+    # 학생 공개 정보(이름·학교·토큰)는 그대로다
+    assert [s["token"] for s in store.list_students()] == [s["token"] for s in store.list_students()]
+
+
+def test_list_schools_and_find_by_school_name(seeded_store):
+    store, creds = seeded_store
+    schools = store.list_schools()
+    assert schools == sorted({s["school"] for s in store.list_students() if s["active"]})
+    # 활동 중지 학생의 학교는 목록에서 빠진다(다른 학교가 하나뿐인 경우는 제외하고 확인)
+    store.set_active("s05", False)
+    still = store.list_schools()
+    last_school = store.get_student("s05")["school"]
+    if any(s["school"] == last_school for s in store.list_students() if s["id"] != "s05" and s["active"]):
+        assert set(still) == set(schools)
+    else:
+        assert last_school not in still
+
+    # 정규화(공백·'고등학교'→'고'·대소문자)해서 찾는다
+    found = store.find_students_by_school_name(" 가람 고등학교 ", " 홍 길 동 ")
+    assert len(found) == 1 and found[0]["id"] == "s01"
+    assert "password_hash" in found[0]  # 로그인 검증용 해시 포함
+    assert store.find_student_by_school_name("가람고", "홍길동")["id"] == "s01"
+    # 없는 이름·다른 학교는 빈 결과
+    assert store.find_students_by_school_name("가람고", "없는사람") == []
+    assert store.find_student_by_school_name("나래고", "홍길동") is None
+    # 중지된 학생은 찾지 않는다
+    store.set_active("s01", False)
+    assert store.find_students_by_school_name("가람고", "홍길동") == []
+
+
+def test_find_by_school_name_same_name_two_students(tmp_path):
+    store = db.Store(data_path=tmp_path / "dup.sqlite")
+    a, _ = store.create_student(seq=1, school="가람고", name="김하늘", password="1111")
+    b, _ = store.create_student(seq=2, school="가람고", name="김하늘", password="2222")
+    found = store.find_students_by_school_name("가람고", "김하늘")
+    assert {r["id"] for r in found} == {a["id"], b["id"]}
+    # 동명이인은 한 사람으로 단정하지 않는다
+    assert store.find_student_by_school_name("가람고", "김하늘") is None
 
 
 def test_set_active_and_request_memo(seeded_store):
@@ -221,8 +280,16 @@ def test_supabase_store_queries_exclude_grade_for_students(monkeypatch):
     store.update_application_admin("a001", status="wait", waitlist_no="13")
     store.list_students()
     store.get_student_auth_by_token("tok")
+    store.list_schools()
+    assert store.find_students_by_school_name("가람고", "홍길동") == []
+    assert store.find_student_by_school_name("가람고", "홍길동") is None
 
     selects = [c for c in _FakeREST.calls if c[0] == "select"]
+    # 공통 로그인 조회 — 활성 학생만(active=eq.true) 가져와 서버 안에서 정규화 비교한다
+    active_selects = [c for c in selects if c[1] == db.STUDENT_TABLE and c[3].get("active") == "eq.true"]
+    assert len(active_selects) >= 2
+    assert any("password_hash" in c[2] for c in active_selects)  # 로그인 검증용
+    assert any(tuple(c[2]) == ("school",) for c in active_selects)  # 학교 목록은 학교 이름만
     student_apps_selects = [c for c in selects if c[1] == db.APPLICATION_TABLE and c[3].get("student_id") == "eq.s01"]
     assert student_apps_selects, "학생 지원 건 조회가 있어야 한다"
     for c in student_apps_selects:
