@@ -1,0 +1,7 @@
+# 횡성인재 수시 결과 입력 (Streamlit Cloud)
+streamlit>=1.43
+pandas>=2.2
+openpyxl>=3.1
+requests>=2.31
+
+# 시험(pytest)용: pytest, playwright 는 앱 실행에는 필요 없습니다.

@@ -1,0 +1,23 @@
+# 비밀·데이터 — 절대 커밋하지 않는다
+.streamlit/secrets.toml
+.env
+data/
+*.sqlite
+*.sqlite3
+*.db
+
+# 실행·시험 산출물
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+*.log
+.DS_Store
+tmp/
+.capture-*/
+
+# 실제 학생 명단이 들어간 산출물은 저장소 밖(downloads/ 등)에만 둔다.
+#  2027_횡성인재_수시_개인링크_비번_배포표.xlsx
+#  2027_횡성인재_수시_Supabase_시드.sql
